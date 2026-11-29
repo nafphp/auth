@@ -50,6 +50,16 @@ Preserve suspended-account rejection, provider/identifier matching on restoratio
 rotation/clearing. Reset request identity appropriately in long-running workers. Required
 class-name provider registrations must be resolvable by the bootstrap's factory.
 
+## Remembering a browser
+
+For an optional persistent login, implement `RememberableIdentity` and increment its
+security version on credential or status changes. Install `RememberStore` explicitly
+in a host migration and construct `RememberLogin` with the same Auth service and a
+host-specific secure cookie name. Call `issue()` immediately after a verified opt-in
+login, `resume()` for a guest on a safe request, and `forget()` before logout.
+Hosts with session-version checks must initialize them from the identity returned by
+`resume()`. Schedule `RememberStore::prune()` for expired records.
+
 ## Verify
 
 Run `composer test`, `composer analyse` and `composer validate --strict`. Test successful and
