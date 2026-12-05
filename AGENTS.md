@@ -65,7 +65,7 @@ Hosts with session-version checks must initialize them from the identity returne
 Use `Auth::runAs()` for scoped identity checks and `authenticatedUser()` for attribution.
 With `SessionImpersonation`, wrap dispatch including authorization in `run()` on every
 request. The host supplies the access policy, protects start and stop against CSRF,
-and enforces any write restrictions. See the README for an example.
+and enforces any write restrictions. See the authentication guide for examples.
 
 ## Verify
 
