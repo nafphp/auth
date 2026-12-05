@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 namespace Tests\Unit;
 
+use LogicException;
 use Naf\Auth\Auth;
 use Naf\Auth\Credentials\PasswordCredentials;
+use Naf\Auth\Exceptions\ForbiddenException;
 use Naf\Auth\Identity\Identity;
+use Naf\Auth\Session\SessionImpersonation;
 use Naf\Auth\Session\SessionStateStore;
 use Naf\Form\Support\Csrf;
 use Naf\Session\Core\Session;
@@ -47,6 +50,118 @@ final class SessionStateStoreTest extends TestCase
         if (session_status() === PHP_SESSION_ACTIVE) {
             session_destroy();
         }
+    }
+
+    public function testPreviewUsesTargetPermissionsAndRestoresTheLoginEvenAfterAnException(): void
+    {
+        $owner  = new Identity('owner', ['admin'], ['manage']);
+        $target = new Identity('target', ['reader'], ['read']);
+        $auth   = (new Auth($this->store))->addProvider('db', new ProviderSpy($target));
+        $auth->setIdentity($owner, 'db');
+        $auth->policy(stdClass::class, static fn($user) => $user === $target);
+        $preview = new SessionImpersonation($auth, $this->session, static fn($user) => $user === $owner);
+        $this->session->set('_csrf', 'old');
+        $preview->start('target');
+        self::assertNull($this->session->get('_csrf'));
+        self::assertSame('owner', $this->store->read()['identifier']);
+
+        try {
+            $preview->run(static function () use ($auth, $owner): void {
+                self::assertTrue($auth->isImpersonating());
+                self::assertSame($owner, $auth->authenticatedUser());
+                self::assertSame('target', $auth->id());
+                self::assertTrue($auth->hasRole('reader'));
+                self::assertTrue($auth->can('read'));
+                self::assertFalse($auth->can('manage'));
+                self::assertTrue($auth->allows('read', new stdClass()));
+
+                throw new RuntimeException('controller failed');
+            });
+        } catch (RuntimeException $error) {
+            self::assertSame('controller failed', $error->getMessage());
+        }
+        self::assertSame($owner, $auth->user());
+        self::assertSame('target', $preview->run($auth->id(...)));
+        $this->session->set('_csrf', 'preview');
+        $preview->stop();
+        self::assertNull($this->session->get('_csrf'));
+        self::assertSame('owner', $preview->run($auth->id(...)));
+    }
+
+    public function testRevocationRejectsTheRequestAndLogoutClearsThePreview(): void
+    {
+        $provider = new ProviderSpy(new Identity('target'));
+        $auth     = (new Auth($this->store))->addProvider('db', $provider);
+        $auth->setIdentity(new Identity('owner'), 'db');
+        $allowed = true;
+        $preview = new SessionImpersonation($auth, $this->session, static function () use (&$allowed) {
+            return $allowed;
+        });
+        $preview->start('target');
+        $allowed = false;
+
+        try {
+            $preview->run(static fn() => self::fail('Must never fall back to the owner.'));
+            self::fail('Expected revoked access.');
+        } catch (ForbiddenException) {
+            self::assertNull($this->session->get(SessionImpersonation::KEY));
+        }
+        $allowed = true;
+        $preview->start('target');
+        $preview->run($auth->logout(...));
+        self::assertNull($auth->user());
+        self::assertNull($this->session->get(SessionImpersonation::KEY));
+    }
+
+    public function testMissingTargetClearsThePreviewWithoutRunningAsTheOwner(): void
+    {
+        $provider = new ProviderSpy(new Identity('target'));
+        $auth     = (new Auth($this->store))->addProvider('db', $provider);
+        $auth->setIdentity(new Identity('owner'), 'db');
+        $preview = new SessionImpersonation($auth, $this->session, static fn() => true);
+        $preview->start('target');
+        $provider->identity = null;
+
+        try {
+            $preview->run(static fn() => self::fail('Missing target must abort dispatch.'));
+            self::fail('Expected denial.');
+        } catch (ForbiddenException) {
+            self::assertNull($this->session->get(SessionImpersonation::KEY));
+            self::assertSame('owner', $auth->id());
+        }
+    }
+
+    public function testResetCannotRestoreOwnerPrivilegesInsidePreview(): void
+    {
+        $auth = (new Auth($this->store))->addProvider('db', new ProviderSpy(new Identity('target')));
+        $auth->setIdentity(new Identity('owner'), 'db');
+        $auth->runAs('target', static fn() => true, static function () use ($auth): void {
+            try {
+                $auth->reset();
+                self::fail('Reset must wait until dispatch ends.');
+            } catch (LogicException) {
+                self::assertSame('target', $auth->id());
+            }
+        });
+        self::assertSame('owner', $auth->id());
+    }
+
+    public function testCannotNestOrStartWithoutAuthorization(): void
+    {
+        $auth = (new Auth($this->store))->addProvider('db', new ProviderSpy(new Identity('target')));
+        $auth->setIdentity(new Identity('owner'), 'db');
+        $deny = new SessionImpersonation($auth, $this->session, static fn() => false);
+
+        try {
+            $deny->start('target');
+            self::fail('Expected denial.');
+        } catch (ForbiddenException) {
+            self::assertNull($this->session->get(SessionImpersonation::KEY));
+        }
+        $preview = new SessionImpersonation($auth, $this->session, static fn() => true);
+        $preview->start('target');
+        $this->expectException(ForbiddenException::class);
+        $preview->run(static fn() => $preview->start('target'));
     }
 
     public function testALoginRotatesTheSessionIdAndStoresTwoValues(): void
