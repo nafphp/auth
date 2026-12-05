@@ -72,6 +72,7 @@ class SessionStateStore implements StateStoreInterface
 
     private function forgetSecrets(): void
     {
+        $this->session->forget(SessionImpersonation::KEY);
         foreach ($this->resetKeys as $key) {
             $this->session->forget($key);
         }

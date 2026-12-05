@@ -60,6 +60,13 @@ login, `resume()` for a guest on a safe request, and `forget()` before logout.
 Hosts with session-version checks must initialize them from the identity returned by
 `resume()`. Schedule `RememberStore::prune()` for expired records.
 
+## Previewing another account
+
+Use `Auth::runAs()` for scoped identity checks and `authenticatedUser()` for attribution.
+With `SessionImpersonation`, wrap dispatch including authorization in `run()` on every
+request. The host supplies the access policy, protects start and stop against CSRF,
+and enforces any write restrictions. See the README for an example.
+
 ## Verify
 
 Run `composer test`, `composer analyse` and `composer validate --strict`. Test successful and

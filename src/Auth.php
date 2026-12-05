@@ -32,9 +32,10 @@ final class Auth
     /** @var array<class-string, callable(IdentityInterface, string, object): bool> */
     private array $policies = [];
 
-    private ?IdentityInterface $identity = null;
-    private ?string $providerName        = null;
-    private bool $restored               = false;
+    private ?IdentityInterface $impersonated = null;
+    private ?IdentityInterface $identity     = null;
+    private ?string $providerName            = null;
+    private bool $restored                   = false;
 
     /**
      * @param StateStoreInterface|null $store Null keeps the login to this request only.
@@ -151,6 +152,10 @@ final class Auth
      */
     public function setIdentity(IdentityInterface $identity, ?string $provider = null): void
     {
+        if ($this->isImpersonating()) {
+            throw new LogicException('End impersonation before signing in.');
+        }
+
         if ($identity->getIdentifier() === '') {
             throw new InvalidArgumentException('An identity identifier cannot be empty.');
         }
@@ -185,6 +190,7 @@ final class Auth
 
     public function logout(): void
     {
+        $this->impersonated = null;
         $this->identity     = null;
         $this->providerName = null;
         $this->restored     = true;
@@ -194,6 +200,10 @@ final class Auth
     /** Forget the loaded identity without logging anybody out. For long-running workers. */
     public function reset(): void
     {
+        if ($this->isImpersonating()) {
+            throw new LogicException('End impersonation before resetting the request.');
+        }
+
         $this->identity     = null;
         $this->providerName = null;
         $this->restored     = false;
@@ -209,11 +219,51 @@ final class Auth
     /** Your own model, exactly as your provider returned it. Null for guests. */
     public function user(): ?IdentityInterface
     {
+        return $this->impersonated ?? $this->authenticatedUser();
+    }
+
+    /** The original login, including while checking another account's permissions. */
+    public function authenticatedUser(): ?IdentityInterface
+    {
         if (!$this->restored) {
             $this->restore();
         }
 
         return $this->identity;
+    }
+
+    public function isImpersonating(): bool
+    {
+        return $this->impersonated !== null;
+    }
+
+    /**
+     * Use the target for identity, role and policy checks only inside the callback.
+     * The host must authorize the pair and decide which operations are safe.
+     *
+     * @template T
+     * @param callable(IdentityInterface, IdentityInterface): bool $authorize
+     * @param callable(): T $work
+     * @return T
+     */
+    public function runAs(string $identifier, callable $authorize, callable $work): mixed
+    {
+        $owner = $this->authenticatedUser();
+        if (!$owner || $this->providerName === null || $this->isImpersonating() || $identifier === $owner->getIdentifier()) {
+            throw new ForbiddenException();
+        }
+        $target = $this->load($this->providerName, $identifier);
+        if (!$target || $authorize($owner, $target) !== true || $this->identity !== $owner) {
+            throw new ForbiddenException();
+        }
+
+        $this->impersonated = $target;
+
+        try {
+            return $work();
+        } finally {
+            $this->impersonated = null;
+        }
     }
 
     public function id(): ?string

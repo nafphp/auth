@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Tests\Unit;
 
+use LogicException;
 use Naf\Auth\Auth;
+use Naf\Auth\Identity\Identity;
 use Naf\Auth\Remember\RememberableIdentity;
 use Naf\Auth\Remember\RememberLogin;
 use Naf\Auth\Remember\RememberStore;
@@ -69,6 +71,13 @@ final class RememberLoginTest extends TestCase
     {
         $this->pdo->exec('UPDATE naf_remembered_sign_ins SET expires_at=0');
         self::assertNull($this->remember->resume());
+    }
+
+    public function testPreviewCannotIssueRememberedCredentials(): void
+    {
+        $this->auth->setIdentity(new Identity('owner'), 'directory');
+        $this->expectException(LogicException::class);
+        $this->auth->runAs('staff-42', static fn() => true, $this->remember->issue(...));
     }
 
     public function testLogoutRevokesDevice(): void

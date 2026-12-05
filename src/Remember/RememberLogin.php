@@ -25,6 +25,10 @@ final readonly class RememberLogin
     /** Call immediately after credential authentication, only when the user opts in. */
     public function issue(): void
     {
+        if ($this->auth->isImpersonating()) {
+            throw new LogicException('An impersonated identity cannot be remembered.');
+        }
+
         $identity = $this->auth->user();
         $provider = $this->auth->providerName();
         if (!$identity instanceof RememberableIdentity || $provider === null) {
