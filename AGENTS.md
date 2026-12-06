@@ -60,6 +60,16 @@ login, `resume()` for a guest on a safe request, and `forget()` before logout.
 Hosts with session-version checks must initialize them from the identity returned by
 `resume()`. Schedule `RememberStore::prune()` for expired records.
 
+## Acting as another account
+
+For session-wide changes (0.2.6+), configure `Auth::allowImpersonation()` before
+resolving the login. Use the supplied owner and target to authorize the pair.
+Protect `impersonate()` and `stopImpersonating()` with POST and CSRF, show the
+effective identity, and attribute writes to both accounts. The owner stays signed
+in. Use `user()` for application decisions and `authenticatedUser()` for login
+checks and attribution. Reset shared Auth instances between requests. Let a
+revocation abort dispatch. Do not combine this mode with the legacy wrapper.
+
 ## Previewing another account
 
 Use `Auth::runAs()` for scoped identity checks and `authenticatedUser()` for attribution.
