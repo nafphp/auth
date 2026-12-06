@@ -8,7 +8,6 @@ use Closure;
 use Naf\Auth\Auth;
 use Naf\Auth\Exceptions\ForbiddenException;
 use Naf\Auth\Identity\IdentityInterface;
-use Naf\Auth\Remember\RememberableIdentity;
 use Naf\Session\Core\Session;
 
 /** Optional browser persistence for Auth::runAs(). The original login stays in its own store. */
@@ -39,7 +38,7 @@ final readonly class SessionImpersonation
             }
 
             $this->session->forget('_csrf');
-            $this->session->set(self::KEY, $this->record($owner, $target));
+            $this->session->set(self::KEY, ImpersonationRecord::for($this->auth->providerName(), $owner, $target));
         });
     }
 
@@ -80,7 +79,7 @@ final readonly class SessionImpersonation
             return $this->auth->runAs(
                 $record['target'],
                 fn(IdentityInterface $owner, IdentityInterface $target): bool
-                    => $record === $this->record($owner, $target) && ($this->authorize)($owner, $target) === true,
+                    => $record === ImpersonationRecord::for($this->auth->providerName(), $owner, $target) && ($this->authorize)($owner, $target) === true,
                 static function () use (&$entered, $work): mixed {
                     $entered = true;
 
@@ -92,17 +91,5 @@ final readonly class SessionImpersonation
                 $this->stop();
             }
         }
-    }
-
-    /** @return array<string, int|string|null> */
-    private function record(IdentityInterface $owner, IdentityInterface $target): array
-    {
-        return [
-            'provider'      => $this->auth->providerName(),
-            'owner'         => $owner->getIdentifier(),
-            'ownerVersion'  => $owner instanceof RememberableIdentity ? $owner->getSecurityVersion() : null,
-            'target'        => $target->getIdentifier(),
-            'targetVersion' => $target instanceof RememberableIdentity ? $target->getSecurityVersion() : null,
-        ];
     }
 }

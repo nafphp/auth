@@ -9,6 +9,7 @@ use Naf\Auth\Auth;
 use Naf\Auth\Credentials\PasswordCredentials;
 use Naf\Auth\Exceptions\ForbiddenException;
 use Naf\Auth\Identity\Identity;
+use Naf\Auth\Provider\ProviderInterface;
 use Naf\Auth\Session\SessionImpersonation;
 use Naf\Auth\Session\SessionStateStore;
 use Naf\Form\Support\Csrf;
@@ -50,6 +51,122 @@ final class SessionStateStoreTest extends TestCase
         if (session_status() === PHP_SESSION_ACTIVE) {
             session_destroy();
         }
+    }
+
+    private function accounts(): Auth
+    {
+        $accounts = [
+            'owner' => new Identity('owner', ['admin'], ['manage']),
+            '42'    => new Identity('42', ['reader'], ['read']),
+        ];
+        $provider = $this->createStub(ProviderInterface::class);
+        $provider->method('find')->willReturnCallback(static fn(string $id) => $accounts[$id] ?? null);
+
+        return (new Auth($this->store))->addProvider('db', $provider);
+    }
+
+    public function testSessionSwitchChangesTheEffectiveIdentityUntilStopped(): void
+    {
+        $this->store = new SessionStateStore($this->session, resetKeys: ['_csrf', 'login_version']);
+        $allow       = static fn($owner, $target) => $owner->getIdentifier() === 'owner' && $target->getIdentifier() === '42';
+        $auth        = $this->accounts()->allowImpersonation($allow);
+        $this->store->write('db', 'owner');
+        $this->session->set('login_version', 7);
+        $this->session->set('_csrf', 'before');
+        $auth->impersonate(42);
+        self::assertNull($this->session->get('_csrf'));
+        self::assertSame('owner', $this->store->read()['identifier']);
+        self::assertSame('42', $auth->id());
+
+        $auth = $this->accounts()->allowImpersonation($allow);
+        self::assertTrue($auth->isImpersonating());
+        self::assertSame('owner', $auth->authenticatedUser()->getIdentifier());
+        self::assertSame(7, $this->session->get('login_version'));
+        self::assertTrue($auth->hasRole('reader'));
+        self::assertTrue($auth->can('read'));
+        self::assertFalse($auth->can('manage'));
+        $auth->policy(stdClass::class, static fn($user) => $user->getIdentifier() === '42');
+        self::assertTrue($auth->allows('edit', new stdClass()));
+        $auth->reset();
+        self::assertSame('42', $auth->id());
+        $this->session->set('_csrf', 'during');
+        $auth->stopImpersonating();
+        self::assertSame(7, $this->session->get('login_version'));
+        self::assertNull($this->session->get('_csrf'));
+        self::assertFalse($auth->isImpersonating());
+        self::assertTrue($auth->can('manage'));
+        self::assertSame('owner', $this->accounts()->id());
+    }
+
+    public function testSessionSwitchRequiresOptInAndCannotNestOrReplaceTheLogin(): void
+    {
+        $this->store->write('db', 'owner');
+        $allow = static fn() => true;
+        $auth  = $this->accounts()->allowImpersonation($allow);
+        foreach ([
+            fn() => $this->accounts()->impersonate(42),
+            fn() => $this->accounts()->allowImpersonation(static fn() => false)->impersonate(42),
+            fn() => $auth->impersonate('owner'),
+            fn() => $auth->impersonate('missing'),
+        ] as $attempt) {
+            try {
+                $attempt();
+                self::fail('Unauthorized switch succeeded.');
+            } catch (ForbiddenException) {
+                self::assertNull($this->session->get(SessionImpersonation::KEY));
+            }
+        }
+        $auth->impersonate(42);
+
+        try {
+            $auth->impersonate(42);
+            self::fail('Nested switch succeeded.');
+        } catch (ForbiddenException) {
+            self::assertSame('42', $auth->id());
+        }
+        $next = $this->accounts()->allowImpersonation($allow);
+
+        try {
+            $next->setIdentity(new Identity('other'), 'db');
+            self::fail('Replaced the original login.');
+        } catch (LogicException) {
+            self::assertSame('42', $next->id());
+        }
+        $next->logout();
+        self::assertNull($this->session->get(SessionImpersonation::KEY));
+        self::assertNull($this->accounts()->id());
+    }
+
+    public function testRevocationCannotExposeOwnerRightsEvenToErrorHandlers(): void
+    {
+        $this->store->write('db', 'owner');
+        foreach ([true, false] as $configured) {
+            $this->accounts()->allowImpersonation(static fn() => true)->impersonate('42');
+            $this->session->set('_csrf', 'during');
+            $next = $this->accounts();
+            if ($configured) {
+                $next->allowImpersonation(static fn() => false);
+            }
+
+            try {
+                $next->user();
+                self::fail('Revocation must interrupt dispatch.');
+            } catch (ForbiddenException) {
+                self::assertNull($next->user());
+                self::assertFalse($next->can('manage'));
+                self::assertNull($this->session->get('_csrf'));
+                self::assertSame('owner', $this->accounts()->id());
+            }
+        }
+    }
+
+    public function testLegacyPreviewCannotBecomeAWritableSessionOnUpgrade(): void
+    {
+        $this->store->write('db', 'owner');
+        $allow = static fn() => true;
+        (new SessionImpersonation($this->accounts(), $this->session, $allow))->start('42');
+        $this->expectException(ForbiddenException::class);
+        $this->accounts()->allowImpersonation($allow)->id();
     }
 
     public function testPreviewUsesTargetPermissionsAndRestoresTheLoginEvenAfterAnException(): void

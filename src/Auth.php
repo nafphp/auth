@@ -14,8 +14,11 @@ use Naf\Auth\Exceptions\UnauthenticatedException;
 use Naf\Auth\Identity\IdentityInterface;
 use Naf\Auth\Identity\UserInterface;
 use Naf\Auth\Provider\ProviderInterface;
+use Naf\Auth\Session\ImpersonationRecord;
+use Naf\Auth\Session\SessionStateStore;
 use Naf\Auth\Session\StateStoreInterface;
 use SensitiveParameter;
+use Throwable;
 use UnexpectedValueException;
 
 /**
@@ -32,6 +35,9 @@ final class Auth
     /** @var array<class-string, callable(IdentityInterface, string, object): bool> */
     private array $policies = [];
 
+    /** @var (Closure(IdentityInterface, IdentityInterface): bool)|null */
+    private ?Closure $authorizeSwitch        = null;
+    private ?IdentityInterface $scoped       = null;
     private ?IdentityInterface $impersonated = null;
     private ?IdentityInterface $identity     = null;
     private ?string $providerName            = null;
@@ -190,6 +196,7 @@ final class Auth
 
     public function logout(): void
     {
+        $this->scoped       = null;
         $this->impersonated = null;
         $this->identity     = null;
         $this->providerName = null;
@@ -200,12 +207,13 @@ final class Auth
     /** Forget the loaded identity without logging anybody out. For long-running workers. */
     public function reset(): void
     {
-        if ($this->isImpersonating()) {
+        if ($this->scoped !== null) {
             throw new LogicException('End impersonation before resetting the request.');
         }
 
         $this->identity     = null;
         $this->providerName = null;
+        $this->impersonated = null;
         $this->restored     = false;
     }
 
@@ -219,7 +227,9 @@ final class Auth
     /** Your own model, exactly as your provider returned it. Null for guests. */
     public function user(): ?IdentityInterface
     {
-        return $this->impersonated ?? $this->authenticatedUser();
+        $owner = $this->authenticatedUser();
+
+        return $this->scoped ?? $this->impersonated ?? $owner;
     }
 
     /** The original login, including while checking another account's permissions. */
@@ -234,7 +244,47 @@ final class Auth
 
     public function isImpersonating(): bool
     {
-        return $this->impersonated !== null;
+        if (!$this->restored && $this->pendingSwitch() !== null) {
+            $this->restore();
+        }
+
+        return $this->scoped !== null || $this->impersonated !== null;
+    }
+
+    /** @param callable(IdentityInterface, IdentityInterface): bool $authorize */
+    public function allowImpersonation(callable $authorize): self
+    {
+        if (!$this->store instanceof SessionStateStore) {
+            throw new LogicException('Session impersonation requires SessionStateStore.');
+        }
+        if ($this->restored) {
+            throw new LogicException('Configure impersonation before resolving the login.');
+        }
+        $this->authorizeSwitch = $authorize(...);
+
+        return $this;
+    }
+
+    /** Act as another account until stopped, revoked or signed out. */
+    public function impersonate(string|int $identifier): void
+    {
+        $owner = $this->authenticatedUser();
+        if (!$owner || !$this->authorizeSwitch || !$this->store instanceof SessionStateStore) {
+            throw new ForbiddenException();
+        }
+        $target = $this->authorizedTarget((string) $identifier, $this->authorizeSwitch);
+        $this->store->switchIdentity($this->switchRecord($owner, $target));
+        $this->impersonated = $target;
+    }
+
+    public function stopImpersonating(): void
+    {
+        $this->authenticatedUser();
+        if (!$this->impersonated || !$this->store instanceof SessionStateStore) {
+            throw new ForbiddenException();
+        }
+        $this->store->switchIdentity(null);
+        $this->impersonated = null;
     }
 
     /**
@@ -248,22 +298,28 @@ final class Auth
      */
     public function runAs(string $identifier, callable $authorize, callable $work): mixed
     {
+        $this->scoped = $this->authorizedTarget($identifier, $authorize);
+
+        try {
+            return $work();
+        } finally {
+            $this->scoped = null;
+        }
+    }
+
+    /** @param callable(IdentityInterface, IdentityInterface): bool $authorize */
+    private function authorizedTarget(string $identifier, callable $authorize): IdentityInterface
+    {
         $owner = $this->authenticatedUser();
         if (!$owner || $this->providerName === null || $this->isImpersonating() || $identifier === $owner->getIdentifier()) {
             throw new ForbiddenException();
         }
         $target = $this->load($this->providerName, $identifier);
-        if (!$target || $authorize($owner, $target) !== true || $this->identity !== $owner) {
+        if (!$target || $authorize($owner, $target) !== true || $this->identity !== $owner || $this->impersonated !== null) {
             throw new ForbiddenException();
         }
 
-        $this->impersonated = $target;
-
-        try {
-            return $work();
-        } finally {
-            $this->impersonated = null;
-        }
+        return $target;
     }
 
     public function id(): ?string
@@ -425,11 +481,56 @@ final class Auth
         return false;
     }
 
-    /** Reload the persisted login. A vanished or swapped account clears the record. */
+    private function pendingSwitch(): mixed
+    {
+        return $this->store instanceof SessionStateStore
+            ? $this->store->impersonation($this->authorizeSwitch !== null)
+            : null;
+    }
+
+    /** @return array<string, int|string|null> */
+    private function switchRecord(IdentityInterface $owner, IdentityInterface $target): array
+    {
+        // A legacy callback preview must never silently become a writable session.
+        return ['effective' => 1] + ImpersonationRecord::for($this->providerName, $owner, $target);
+    }
+
     private function restore(): void
     {
         $this->restored = true;
-        $record         = $this->store?->read();
+        $record         = $this->pendingSwitch();
+        if ($record === null || !$this->store instanceof SessionStateStore) {
+            $this->restoreLogin();
+
+            return;
+        }
+
+        try {
+            $this->restoreLogin();
+            $owner = $this->identity;
+            if (!$owner || !$this->authorizeSwitch || !is_array($record) || !is_string($record['target'] ?? null)) {
+                throw new ForbiddenException();
+            }
+            $this->impersonated = $this->authorizedTarget(
+                $record['target'],
+                fn(IdentityInterface $login, IdentityInterface $target): bool
+                    => $record === $this->switchRecord($login, $target) && ($this->authorizeSwitch)($login, $target) === true,
+            );
+        } catch (Throwable $error) {
+            // Even an error handler must not inherit the owner's rights on this request.
+            $this->identity     = null;
+            $this->impersonated = null;
+            $this->providerName = null;
+            $this->store->switchIdentity(null);
+
+            throw $error;
+        }
+    }
+
+    /** Reload the persisted login. A vanished or swapped account clears the record. */
+    private function restoreLogin(): void
+    {
+        $record = $this->store?->read();
 
         if ($record === null) {
             return;

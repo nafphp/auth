@@ -70,6 +70,31 @@ class SessionStateStore implements StateStoreInterface
         }
     }
 
+    /** @internal Leave legacy callback records to SessionImpersonation unless the host opts in. */
+    public function impersonation(bool $enabled): mixed
+    {
+        $record = $this->session->get(SessionImpersonation::KEY);
+
+        return $enabled || isset($record['effective']) ? $record : null;
+    }
+
+    /**
+     * @internal
+     * @param array<string, int|string|null>|null $record
+     */
+    public function switchIdentity(?array $record): void
+    {
+        // Login-bound values (for example the owner's security version) still apply.
+        $this->session->forget(SessionImpersonation::KEY);
+        $this->session->forget('_csrf');
+        if ($record !== null) {
+            if (session_status() !== PHP_SESSION_ACTIVE) {
+                throw new RuntimeException('Impersonation requires an active session.');
+            }
+            $this->session->set(SessionImpersonation::KEY, $record);
+        }
+    }
+
     private function forgetSecrets(): void
     {
         $this->session->forget(SessionImpersonation::KEY);
