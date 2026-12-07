@@ -135,16 +135,46 @@ final class Auth
      */
     public function authenticate(#[SensitiveParameter] CredentialsInterface $credentials, ?string $provider = null): bool
     {
-        $name     = $provider ?? $this->soleProvider();
-        $identity = self::usable($this->provider($name)->authenticate($credentials));
+        return $this->authenticateInOrder($credentials, [$provider ?? $this->soleProvider()]);
+    }
 
-        if ($identity === null) {
-            return false;
+    /**
+     * Try the named providers in the supplied order and persist the source that signs in.
+     * A provider returning null permits fallback unless the caller vetoes it.
+     * A suspended identity or an exception ends the attempt.
+     *
+     * @param list<string> $providers The sources permitted to receive these credentials.
+     * @param (callable(string): bool)|null $continueAfterRejection Called with the rejecting provider when another is available.
+     */
+    public function authenticateInOrder(
+        #[SensitiveParameter]
+        CredentialsInterface $credentials,
+        array $providers,
+        ?callable $continueAfterRejection = null,
+    ): bool {
+        foreach ($providers as $name) {
+            if (!$this->hasProvider($name)) {
+                throw new InvalidArgumentException('Unknown provider: ' . $name . '.');
+            }
         }
 
-        $this->setIdentity($identity, $name);
+        $last = array_key_last($providers);
+        foreach ($providers as $index => $name) {
+            $identity = $this->provider($name)->authenticate($credentials);
+            if ($identity !== null) {
+                if (self::usable($identity) === null) {
+                    return false;
+                }
+                $this->setIdentity($identity, $name);
 
-        return true;
+                return true;
+            }
+            if ($index !== $last && $continueAfterRejection !== null && !$continueAfterRejection($name)) {
+                return false;
+            }
+        }
+
+        return false;
     }
 
     /**

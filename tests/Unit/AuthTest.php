@@ -16,6 +16,7 @@ use PHPUnit\Framework\TestCase;
 use RuntimeException;
 use SensitiveParameter;
 use stdClass;
+use Tests\Fixtures\Member;
 use Tests\Fixtures\MemoryStore;
 use Tests\Fixtures\ProviderSpy;
 
@@ -93,6 +94,87 @@ final class AuthTest extends TestCase
         self::assertFalse($this->auth->authenticate(new PasswordCredentials('alice', 'wrong'), 'ldap'));
         self::assertSame(0, $this->database->attempts);
         self::assertFalse($this->auth->check());
+        self::assertSame(0, $this->store->writes);
+    }
+
+    public function testOrderedLoginUsesTheFirstSuccessfulProviderAndRestoresThroughIt(): void
+    {
+        $this->withBoth();
+        $credentials = new PasswordCredentials('alice', 'valid');
+
+        self::assertTrue($this->auth->authenticateInOrder($credentials, ['ldap', 'database']));
+        self::assertSame(0, $this->database->attempts);
+
+        $this->ldap->identity = null;
+        self::assertTrue($this->auth->authenticateInOrder($credentials, ['ldap', 'database']));
+        self::assertSame(2, $this->ldap->attempts);
+        self::assertSame(1, $this->database->attempts);
+        self::assertSame(['provider' => 'database', 'identifier' => '42'], $this->store->record);
+
+        $this->auth->reset();
+        self::assertTrue($this->auth->hasRole('admin'));
+        self::assertSame(0, $this->ldap->lookups);
+    }
+
+    public function testCallerCanPreventFallbackAfterARejection(): void
+    {
+        $this->withBoth();
+        $this->database->identity = null;
+
+        $allowed = $this->auth->authenticateInOrder(
+            new PasswordCredentials('alice', 'valid'),
+            ['database', 'ldap'],
+            static function (string $provider): bool {
+                self::assertSame('database', $provider);
+
+                return false;
+            },
+        );
+
+        self::assertFalse($allowed);
+        self::assertSame(1, $this->database->attempts);
+        self::assertSame(0, $this->ldap->attempts);
+        self::assertSame(0, $this->store->writes);
+    }
+
+    public function testAnExplicitlySuspendedIdentityStopsOrderedLogin(): void
+    {
+        $this->withBoth();
+        $this->database->identity = new Member('42', active: false);
+
+        self::assertFalse($this->auth->authenticateInOrder(new PasswordCredentials('alice', 'valid'), ['database', 'ldap']));
+        self::assertSame(0, $this->ldap->attempts);
+        self::assertSame(0, $this->store->writes);
+    }
+
+    public function testAProviderErrorStopsOrderedLogin(): void
+    {
+        $broken = $this->createMock(ProviderInterface::class);
+        $broken->expects(self::once())->method('authenticate')->willThrowException(new RuntimeException('Directory unavailable.'));
+        $this->auth->addProvider('broken', $broken)->addProvider('database', $this->database);
+
+        $this->expectExceptionMessage('Directory unavailable.');
+
+        try {
+            $this->auth->authenticateInOrder(new PasswordCredentials('alice', 'valid'), ['broken', 'database']);
+        } finally {
+            self::assertSame(0, $this->database->attempts);
+            self::assertSame(0, $this->store->writes);
+        }
+    }
+
+    public function testAnUnknownProviderIsRejectedBeforeTryingAnyCredentials(): void
+    {
+        $this->withBoth();
+
+        try {
+            $this->auth->authenticateInOrder(new PasswordCredentials('alice', 'valid'), ['database', 'unknown']);
+            self::fail('An unregistered provider must invalidate the sequence.');
+        } catch (InvalidArgumentException $exception) {
+            self::assertSame('Unknown provider: unknown.', $exception->getMessage());
+        }
+
+        self::assertSame(0, $this->database->attempts);
         self::assertSame(0, $this->store->writes);
     }
 
